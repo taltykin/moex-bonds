@@ -1,5 +1,5 @@
 """
-Профессиональный скринер облигаций Московской Биржи (ISS MOEX API + Открытые рейтинги АКРА/Эксперт РА) v13.
+Профессиональный скринер облигаций Московской Биржи (ISS MOEX API + Открытые рейтинги АКРА/Эксперт РА) v16.
 Архитектура фильтрации от общего к частному:
 - Уровень 1 (База): Эмитент, Тип купона, Срок, Оферта и Амортизация (всегда активны).
 - Уровень 2 (Качество): Кредитный рейтинг (АКРА/Эксперт РА/НКР/НРА) и Ликвидность.
@@ -28,7 +28,7 @@ except ImportError:
 # ==============================================================================
 CONFIG = {
     # === ВЫВОД И СОРТИРОВКА ===
-    "output_mode": "terminal",          # "terminal", "file", "both"
+    "output_mode": "file",              # "terminal", "file", "both"
     "output_filename": "screened_bonds.xlsx",
     "sort_by": "ytm",                   # "ytm", "tkd", "coupon_rate", "rating", "maturity", "price", "volume", "smart"
     "sort_order": "desc",               # "desc" (по убыванию), "asc" (по возрастанию)
@@ -36,17 +36,17 @@ CONFIG = {
 
     # === УРОВЕНЬ 1: БАЗОВЫЕ ПАРАМЕТРЫ ВЫПУСКА (Всегда активны) ===
     "issuer_type": "all",               # "all", "corporate", "ofz", "municipal"
-    "coupon_type": "all",               # "all", "fixed", "floater"
-    "min_days_to_mat": 365,             # Мин. дней до погашения (None = без ограничения)
-    "max_days_to_mat": 730,             # Макс. дней до погашения (None = без ограничения)
+    "coupon_type": "floater",             # "all", "fixed", "floater"
+    "min_days_to_mat": None,             # Мин. дней до погашения (None = без ограничения)
+    "max_days_to_mat": None,           # Макс. дней до погашения (None = без ограничения)
     "has_offer": "no",                  # "no" (без оферты), "yes" (с офертой), "any" (не важно)
     "has_amortization": "no",           # "no" (без амортизации), "yes" (с амортизацией), "any" (не важно)
 
     # === УРОВЕНЬ 2: НАДЁЖНОСТЬ И ЛИКВИДНОСТЬ (Всегда активны) ===
-    "min_rating": "BB-",                # "AAA", "AA+", ..., "BB-", "B-" или "all" / None
+    "min_rating": "all",                # "AAA", "AA+", ..., "BB-", "B-" или "all" / None
     "max_rating": "all",                # Верхняя граница рейтинга или "all" / None
     "allow_unrated": True,              # True = оставлять бумаги без опубликованного рейтинга; False = исключать
-    "min_volume_rub": 50_000,           # Мин. дневной оборот в ₽ (0 = не фильтровать по обороту)
+    "min_volume_rub": 0,           # Мин. дневной оборот в ₽ (0 = не фильтровать по обороту)
 
     # === УРОВЕНЬ 3: МОДУЛЬ ТОНКОЙ НАСТРОЙКИ (Доходность, цена, частота купона) ===
     "use_advanced_filters": False,      # <-- True = включить блок ниже; False = пропустить весь блок
@@ -118,7 +118,7 @@ def normalize_rating_code(raw_rating):
     return None
 
 
-def build_session(proxy=None):
+def build_session(proxy=None, max_retries=1, pool_maxsize=25):
     import urllib3
     from requests.adapters import HTTPAdapter
     from urllib3.util.retry import Retry
@@ -133,12 +133,12 @@ def build_session(proxy=None):
         "Connection": "keep-alive"
     })
     retries = Retry(
-        total=3,
-        backoff_factor=0.8,
+        total=max_retries,
+        backoff_factor=0.3,
         status_forcelist=[429, 500, 502, 503, 504],
         allowed_methods=["GET"]
     )
-    adapter = HTTPAdapter(max_retries=retries)
+    adapter = HTTPAdapter(max_retries=retries, pool_connections=pool_maxsize, pool_maxsize=pool_maxsize)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
 
@@ -187,21 +187,23 @@ def fetch_moex_bonds_data(proxy=None):
 
 
 def fetch_public_ratings_map(proxy=None):
-    session = build_session(proxy=proxy)
+    session = build_session(proxy=proxy, max_retries=0, pool_maxsize=6)
     ratings_map = {}
 
-    smartlab_urls = [
+    urls = [
         "https://smart-lab.ru/q/bonds/",
         "https://smart-lab.ru/q/bonds/order_by_val_to_day/desc/page1/",
         "https://smart-lab.ru/q/bonds/order_by_val_to_day/desc/page2/",
         "https://smart-lab.ru/q/subfed/",
+        "https://www.dohod.ru/analytic/bonds",
     ]
 
-    for url in smartlab_urls:
+    def fetch_one_page(url):
+        local_map = {}
         try:
-            r = session.get(url, timeout=12)
+            r = session.get(url, timeout=(3, 5))
             if r.status_code != 200 or not r.text:
-                continue
+                return local_map
             tr_blocks = re.findall(r"<tr[^>]*>(.*?)</tr>", r.text, flags=re.S | re.I)
             for tr in tr_blocks:
                 sec_match = re.search(r"/q/(?:bonds|ofz|subfed)/([A-Z0-9]{10,14})", tr, flags=re.I)
@@ -209,86 +211,119 @@ def fetch_public_ratings_map(proxy=None):
                     sec_match = re.search(r"\b((?:RU000|SU2|XS0)[A-Z0-9]{7,10})\b", tr, flags=re.I)
                 if not sec_match:
                     continue
-
                 secid = sec_match.group(1).upper()
                 tds = re.findall(r"<td[^>]*>(.*?)</td>", tr, flags=re.S | re.I)
-                clean_cells = [re.sub(r"<[^>]+>", " ", td).strip() for td in tds]
-
-                for cell in clean_cells:
-                    c_clean = cell.strip()
+                for td in tds:
+                    c_clean = re.sub(r"<[^>]+>", " ", td).strip()
                     if 1 <= len(c_clean) <= 14:
                         if re.fullmatch(r"(?:ru|RU)?\s*(?:AAA|AA[+-]?|A[+-]?|BBB[+-]?|BB[+-]?|B[+-]?|CCC[+-]?|CC|C|SD|RD|D)\s*(?:\(RU\)|\.ru)?", c_clean, flags=re.I):
                             norm = normalize_rating_code(c_clean)
                             if norm:
                                 score = RATING_SCORE_MAP[norm]
-                                if secid not in ratings_map or score > ratings_map[secid]["score"]:
-                                    ratings_map[secid] = {"rating": norm, "label": norm, "score": score}
-                                break
-        except Exception:
-            continue
-
-    if len(ratings_map) < 20:
-        try:
-            r = session.get("https://www.dohod.ru/analytic/bonds", timeout=12)
-            if r.status_code == 200 and r.text:
-                tr_blocks = re.findall(r"<tr[^>]*>(.*?)</tr>", r.text, flags=re.S | re.I)
-                for tr in tr_blocks:
-                    sec_match = re.search(r"\b((?:RU000|SU2|XS0)[A-Z0-9]{7,10})\b", tr, flags=re.I)
-                    if not sec_match:
-                        continue
-                    secid = sec_match.group(1).upper()
-                    tds = re.findall(r"<td[^>]*>(.*?)</td>", tr, flags=re.S | re.I)
-                    for td in tds:
-                        c_clean = re.sub(r"<[^>]+>", " ", td).strip()
-                        if 1 <= len(c_clean) <= 14 and re.fullmatch(r"(?:ru|RU)?\s*(?:AAA|AA[+-]?|A[+-]?|BBB[+-]?|BB[+-]?|B[+-]?|CCC[+-]?|CC|C|SD|RD|D)\s*(?:\(RU\)|\.ru)?", c_clean, flags=re.I):
-                            norm = normalize_rating_code(c_clean)
-                            if norm:
-                                score = RATING_SCORE_MAP[norm]
-                                if secid not in ratings_map or score > ratings_map[secid]["score"]:
-                                    ratings_map[secid] = {"rating": norm, "label": norm, "score": score}
+                                if secid not in local_map or score > local_map[secid]["score"]:
+                                    local_map[secid] = {"rating": norm, "label": norm, "score": score}
                                 break
         except Exception:
             pass
+        return local_map
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        for res in ex.map(fetch_one_page, urls):
+            for k, v in res.items():
+                if k not in ratings_map or v["score"] > ratings_map[k]["score"]:
+                    ratings_map[k] = v
 
     return ratings_map
 
 
-def check_bond_schedule_details(secid, proxy=None):
-    url = f"https://iss.moex.com/iss/statistics/engines/stock/markets/bonds/bondization/{secid}.json?iss.meta=off"
-    session = build_session(proxy=proxy)
+def check_bond_schedule_details(secid, session):
+    """
+    Быстрая проверка графика купонов (с пагинацией до погашения), амортизации и оферты
+    через единую переиспользуемую HTTP-сессию (1 запрос для 95% бумаг).
+    """
     has_amort = False
     has_offer = False
+    is_floater = False
+    today_str = datetime.now().strftime("%Y-%m-%d")
 
     try:
-        r = session.get(url, timeout=10)
-        if r.status_code == 200:
+        start = 0
+        all_future_coupons = []
+        c_cols_saved = []
+
+        while True:
+            url = (
+                f"https://iss.moex.com/iss/statistics/engines/stock/markets/bonds/bondization/{secid}.json"
+                f"?iss.meta=off&limit=100&start={start}"
+            )
+            r = session.get(url, timeout=(3, 6))
+            if r.status_code != 200:
+                break
             data = r.json()
 
-            amort_block = data.get("amortizations", {})
-            amort_rows = amort_block.get("data", [])
-            amort_cols = amort_block.get("columns", [])
-            if len(amort_rows) > 1:
-                has_amort = True
-            elif len(amort_rows) == 1 and amort_cols:
-                row_dict = dict(zip(amort_cols, amort_rows[0]))
-                prc = row_dict.get("valueprc")
-                if prc is not None and float(prc) < 100.0:
+            if start == 0:
+                amort_block = data.get("amortizations", {})
+                amort_rows = amort_block.get("data", [])
+                amort_cols = amort_block.get("columns", [])
+                if len(amort_rows) > 1:
                     has_amort = True
+                elif len(amort_rows) == 1 and amort_cols:
+                    row_dict = dict(zip(amort_cols, amort_rows[0]))
+                    prc = row_dict.get("valueprc")
+                    if prc is not None and float(prc) < 100.0:
+                        has_amort = True
 
-            offers_block = data.get("offers", {})
-            offers_rows = offers_block.get("data", [])
-            offers_cols = offers_block.get("columns", [])
-            if offers_rows and offers_cols:
-                today_str = datetime.now().strftime("%Y-%m-%d")
-                date_idx = offers_cols.index("offerdate") if "offerdate" in offers_cols else -1
-                for o_row in offers_rows:
-                    if date_idx != -1 and o_row[date_idx] and str(o_row[date_idx]) >= today_str:
-                        has_offer = True
-                        break
+                offers_block = data.get("offers", {})
+                offers_rows = offers_block.get("data", [])
+                offers_cols = offers_block.get("columns", [])
+                if offers_rows and offers_cols:
+                    date_idx = offers_cols.index("offerdate") if "offerdate" in offers_cols else -1
+                    for o_row in offers_rows:
+                        if date_idx != -1 and o_row[date_idx] and str(o_row[date_idx]) >= today_str:
+                            has_offer = True
+                            break
+
+            coupons_block = data.get("coupons", {})
+            c_rows = coupons_block.get("data", [])
+            c_cols = coupons_block.get("columns", [])
+            if not c_rows or not c_cols:
+                break
+            c_cols_saved = c_cols
+            cdate_idx = c_cols.index("coupondate") if "coupondate" in c_cols else -1
+            for row in c_rows:
+                if cdate_idx != -1 and row[cdate_idx] and str(row[cdate_idx]) > today_str:
+                    all_future_coupons.append(row)
+
+            cursor_block = data.get("coupons.cursor", {})
+            cur_rows = cursor_block.get("data", [])
+            cur_cols = cursor_block.get("columns", [])
+            if cur_rows and cur_cols and "TOTAL" in cur_cols and "PAGESIZE" in cur_cols:
+                total = cur_rows[0][cur_cols.index("TOTAL")]
+                page_size = cur_rows[0][cur_cols.index("PAGESIZE")]
+                start += page_size
+                if start >= total:
+                    break
+            else:
+                if len(c_rows) < 100:
+                    break
+                start += len(c_rows)
+
+        if len(all_future_coupons) >= 2 and c_cols_saved:
+            vrub_idx = c_cols_saved.index("value_rub") if "value_rub" in c_cols_saved else -1
+            vprc_idx = c_cols_saved.index("valueprc") if "valueprc" in c_cols_saved else -1
+            unknown_count = 0
+            for fc in all_future_coupons[1:]:
+                v_rub = fc[vrub_idx] if vrub_idx != -1 else None
+                v_prc = fc[vprc_idx] if vprc_idx != -1 else None
+                if (v_rub is None or float(v_rub) == 0.0) and (v_prc is None or float(v_prc) == 0.0):
+                    unknown_count += 1
+            if unknown_count >= 1:
+                is_floater = True
+
     except Exception:
         pass
 
-    return secid, has_amort, has_offer
+    return secid, has_amort, has_offer, is_floater
 
 
 def normalize_freq_list(freq_arg):
@@ -321,11 +356,15 @@ def normalize_freq_list(freq_arg):
 
 
 def detect_coupon_type(row):
+    ctype_raw = str(row.get("COUPONTYPE", "")).lower()
+    if any(k in ctype_raw for k in ["плавающ", "перемен", "float", "var"]):
+        return "Плавающий"
+
     name = str(row.get("SHORTNAME", "")).upper()
     secid = str(row.get("SECID", "")).upper()
     full_name = str(row.get("NAME", "")).upper()
 
-    markers = ["ПК", "-ПК", "ФЛ", "-ФЛ", "ФЛОАТ", "FLOATER", "RUONIA", "КС+", "КС +"]
+    markers = ["ПК", "-ПК", " ПК", "ФЛ", "-ФЛ", "ФЛОАТ", "FLOAT", "RUONIA", "КС+", "КС +", "КС-", "KEYRATE"]
     if any(m in name or m in full_name for m in markers) or secid.startswith("SU29"):
         return "Плавающий"
 
@@ -395,7 +434,7 @@ def screen_moex_bonds(cfg=None):
 
     if show_terminal:
         print("=" * 88)
-        print("🔍 СКРИНЕР ОБЛИГАЦИЙ МОСБИРЖИ (ISS MOEX API) v13")
+        print("🔍 СКРИНЕР ОБЛИГАЦИЙ МОСБИРЖИ (ISS MOEX API) v16")
         print(f" • Сортировка:            {sort_desc} ({order_desc})")
         print(f" • Уровень 1 (База):      Эмитент={c['issuer_type']} | Купон={c['coupon_type']} | Срок={c['min_days_to_mat']}..{c['max_days_to_mat']} дн. | Оферта={c['has_offer']} | Аморт={c['has_amortization']}")
         print(f" • Уровень 2 (Качество):  Рейтинг={c['min_rating']}..{c['max_rating']} (без рейтинга: {c['allow_unrated']}) | Мин. оборот={c['min_volume_rub']:,.0f} ₽")
@@ -408,9 +447,17 @@ def screen_moex_bonds(cfg=None):
             print("Не удалось получить данные с Мосбиржи. Проверьте интернет-соединение.")
         return pd.DataFrame()
 
-    if show_terminal:
+    need_ratings = (
+        str(c["min_rating"]).lower() not in ["all", "none", ""]
+        or str(c["max_rating"]).lower() not in ["all", "none", ""]
+        or (not c["allow_unrated"])
+        or effective_sort_by in ["rating", "smart"]
+    )
+    if need_ratings:
         print("Загружаем кредитные рейтинги (АКРА / Эксперт РА / НКР / НРА)...")
-    public_ratings = fetch_public_ratings_map(proxy=proxy)
+        public_ratings = fetch_public_ratings_map(proxy=proxy)
+    else:
+        public_ratings = {}
 
     df = raw_df.copy()
     num_cols = [
@@ -604,27 +651,35 @@ def screen_moex_bonds(cfg=None):
         candidates = df_l2.copy()
 
     # ==========================================================================
-    # ГЛУБОКАЯ ПРОВЕРКА ГРАФИКА (bondization) ПО ОСТАВШИМСЯ КАНДИДАТАМ
+    # ГЛУБОКАЯ ПРОВЕРКА ГРАФИКА (bondization): ОФЕРТА, АМОРТИЗАЦИЯ И СКРЫТЫЕ ФЛОАТЕРЫ
     # ==========================================================================
-    if not candidates.empty and (ha != "any" or ho != "any"):
-        if show_terminal:
-            print(f"Сверяем официальный график амортизации и оферт по {len(candidates)} кандидатам...")
+    need_schedule_check = (ha != "any") or (ho != "any") or (ct != "all")
+    if not candidates.empty and need_schedule_check:
         secids = candidates["SECID"].unique().tolist()
+        total_cands = len(secids)
+        print(f"Сверяем официальный график купонов, амортизации и оферт по {total_cands} кандидатам...")
         schedule_map = {}
-        with ThreadPoolExecutor(max_workers=10) as executor:
-            futures = {executor.submit(check_bond_schedule_details, s, proxy): s for s in secids}
+        shared_session = build_session(proxy=proxy, max_retries=1, pool_maxsize=24)
+        done_cnt = 0
+        with ThreadPoolExecutor(max_workers=20) as executor:
+            futures = {executor.submit(check_bond_schedule_details, s, shared_session): s for s in secids}
             for future in as_completed(futures):
-                s_id, fut_amort, fut_offer = future.result()
-                schedule_map[s_id] = (fut_amort, fut_offer)
+                s_id, fut_amort, fut_offer, fut_floater = future.result()
+                schedule_map[s_id] = (fut_amort, fut_offer, fut_floater)
+                done_cnt += 1
+                if done_cnt % 50 == 0 or done_cnt == total_cands:
+                    print(f"   Проверено графиков: {done_cnt} / {total_cands}")
 
         for idx, row in candidates.iterrows():
             s_id = row["SECID"]
             if s_id in schedule_map:
-                fut_amort, fut_offer = schedule_map[s_id]
+                fut_amort, fut_offer, fut_floater = schedule_map[s_id]
                 if fut_amort:
                     candidates.at[idx, "HAS_AMORT"] = True
                 if fut_offer:
                     candidates.at[idx, "HAS_OFFER"] = True
+                if fut_floater:
+                    candidates.at[idx, "COUPON_TYPE_NAME"] = "Плавающий"
 
         sched_mask = pd.Series(True, index=candidates.index)
         if ha in ["no", "false", "нет", "без"]:
@@ -636,6 +691,11 @@ def screen_moex_bonds(cfg=None):
             sched_mask &= (~candidates["HAS_OFFER"])
         elif ho in ["yes", "true", "да", "с"]:
             sched_mask &= candidates["HAS_OFFER"]
+
+        if ct in ["fixed", "постоянный", "фиксированный"]:
+            sched_mask &= (candidates["COUPON_TYPE_NAME"] == "Постоянный / Фиксированный")
+        elif is_floater_search:
+            sched_mask &= (candidates["COUPON_TYPE_NAME"] == "Плавающий")
 
         filtered = candidates[sched_mask].copy()
         funnel.append(f"Сверка графика (Итог): {len(filtered)}")
@@ -768,7 +828,7 @@ def screen_moex_bonds(cfg=None):
 
 
 def parse_cli_args():
-    parser = argparse.ArgumentParser(description="Скринер облигаций Мосбиржи v13")
+    parser = argparse.ArgumentParser(description="Скринер облигаций Мосбиржи v16")
     parser.add_argument("-o", "--output", choices=["terminal", "file", "both"], default=CONFIG["output_mode"], help="Режим вывода")
     parser.add_argument("-s", "--sort", choices=list(SORT_OPTIONS_MAP.keys()), default=CONFIG["sort_by"], help="Поле сортировки")
     parser.add_argument("--order", choices=["desc", "asc"], default=CONFIG["sort_order"], help="Направление сортировки")
