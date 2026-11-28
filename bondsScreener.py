@@ -38,7 +38,7 @@ CONFIG = {
     "issuer_type": "all",               # "all", "corporate", "ofz", "municipal"
     "coupon_type": "floater",             # "all", "fixed", "floater"
     "min_days_to_mat": None,             # Мин. дней до погашения (None = без ограничения)
-    "max_days_to_mat": None,           # Макс. дней до погашения (None = без ограничения)
+    "max_days_to_mat": 365,           # Макс. дней до погашения (None = без ограничения)
     "has_offer": "no",                  # "no" (без оферты), "yes" (с офертой), "any" (не важно)
     "has_amortization": "no",           # "no" (без амортизации), "yes" (с амортизацией), "any" (не важно)
 
