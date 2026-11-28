@@ -1,18 +1,9 @@
 """
-Профессиональный скринер облигаций Московской Биржи (ISS MOEX API + Открытые рейтинги АКРА/Эксперт РА) v11.
-Все пользовательские настройки вынесены в САМОЕ НАЧАЛО ФАЙЛА (блок CONFIG).
-
-Исправлено и добавлено в v11:
-1. Решена проблема пустой выдачи из-за закрытого платного API рейтингов MOEX ISS:
-   - Скринер автоматически подгружает актуальные рейтинги АКРА, Эксперт РА, НКР и НРА
-     из открытых публичных сводок (Smart-Lab / Dohod.ru) и сопоставляет их по ISIN / SECID и имени выпуска.
-   - Добавлена защита от сбоя внешнего источника рейтингов: если внешний парсер временно недоступен,
-     скринер предупредит в терминале и не обнулит выдачу вслепую.
-2. Фильтрация по КРЕДИТНОМУ РЕЙТИНГУ:
-   - `min_rating`    -> Минимальный допустимый рейтинг (например, "A-" или "BBB+")
-   - `max_rating`    -> Максимальный рейтинг (например, "AA+" или "all")
-   - `allow_unrated` -> Включать ли бумаги без опубликованного рейтинга (True / False)
-3. Сортировка по кредитному рейтингу (`sort_by = "rating"`).
+Профессиональный скринер облигаций Московской Биржи (ISS MOEX API + Открытые рейтинги АКРА/Эксперт РА) v13.
+Архитектура фильтрации от общего к частному:
+- Уровень 1 (База): Эмитент, Тип купона, Срок, Оферта и Амортизация (всегда активны).
+- Уровень 2 (Качество): Кредитный рейтинг (АКРА/Эксперт РА/НКР/НРА) и Ликвидность.
+- Уровень 3 (Тонкая настройка): Модульный блок `use_advanced_filters` (YTM, купон, ТКД, цена, частота выплат).
 """
 
 import sys
@@ -21,106 +12,58 @@ import math
 import argparse
 import requests
 import pandas as pd
-from io import StringIO
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import openpyxl
-from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-from openpyxl.utils import get_column_letter
+
+try:
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+    HAS_OPENPYXL = True
+except ImportError:
+    HAS_OPENPYXL = False
 
 # ==============================================================================
-# 🎯 НАСТРОЙКИ СКРИНЕРА (РЕДАКТИРУЙТЕ ЗДЕСЬ)
+# 🎯 НАСТРОЙКИ СКРИНЕРА (ОТ ОБЩЕГО К ЧАСТНОМУ)
 # ==============================================================================
 CONFIG = {
-    # 1. КУДА ВЫВОДИТЬ РЕЗУЛЬТАТ:
-    #    "both"     -> И в терминал на экран, и в Excel-файл (по умолчанию)
-    #    "terminal" -> Только в терминал (быстрый просмотр без файлов)
-    #    "file"     -> Только в Excel-файл (тихий режим)
-    "output_mode": "terminal",
+    # === ВЫВОД И СОРТИРОВКА ===
+    "output_mode": "terminal",          # "terminal", "file", "both"
     "output_filename": "screened_bonds.xlsx",
+    "sort_by": "ytm",                   # "ytm", "tkd", "coupon_rate", "rating", "maturity", "price", "volume", "smart"
+    "sort_order": "desc",               # "desc" (по убыванию), "asc" (по возрастанию)
+    "show_funnel": True,                # Показывать воронку отсева после каждого уровня
 
-    # 2. СОРТИРОВКА РЕЗУЛЬТАТА:
-    #    Доступные варианты `sort_by`:
-    #    - "ytm"          -> По доходности к погашению (YTM, %)
-    #    - "tkd"          -> По текущей купонной доходности к цене покупки (ТКД, %)
-    #    - "coupon_rate"  -> По ставке купона к номиналу (%)
-    #    - "coupon_rub"   -> По сумме купонной выплаты в рублях (₽)
-    #    - "maturity"     -> По сроку до погашения (дней)
-    #    - "price"        -> По чистой цене (% от номинала)
-    #    - "volume"       -> По объему торгов / ликвидности (₽)
-    #    - "nkd"          -> По накопленному купонному доходу (НКД, ₽)
-    #    - "freq"         -> По частоте выплат в год (12 -> 4 -> 2 -> 1)
-    #    - "rating"       -> По кредитному рейтингу (AAA -> AA+ -> ... -> B-)
-    #    - "smart"        -> Умный баланс: высокая доходность + высокая ликвидность + рейтинг
-    "sort_by": "ytm",
+    # === УРОВЕНЬ 1: БАЗОВЫЕ ПАРАМЕТРЫ ВЫПУСКА (Всегда активны) ===
+    "issuer_type": "all",               # "all", "corporate", "ofz", "municipal"
+    "coupon_type": "all",               # "all", "fixed", "floater"
+    "min_days_to_mat": 365,             # Мин. дней до погашения (None = без ограничения)
+    "max_days_to_mat": 730,             # Макс. дней до погашения (None = без ограничения)
+    "has_offer": "no",                  # "no" (без оферты), "yes" (с офертой), "any" (не важно)
+    "has_amortization": "no",           # "no" (без амортизации), "yes" (с амортизацией), "any" (не важно)
 
-    #    Направление сортировки `sort_order`:
-    #    - "desc" -> По убыванию (от большего к меньшему: макс. доходность / высший рейтинг AAA)
-    #    - "asc"  -> По возрастанию (от меньшего к большему: ближайший срок / мин. цена)
-    "sort_order": "desc",
+    # === УРОВЕНЬ 2: НАДЁЖНОСТЬ И ЛИКВИДНОСТЬ (Всегда активны) ===
+    "min_rating": "BB-",                # "AAA", "AA+", ..., "BB-", "B-" или "all" / None
+    "max_rating": "all",                # Верхняя граница рейтинга или "all" / None
+    "allow_unrated": True,              # True = оставлять бумаги без опубликованного рейтинга; False = исключать
+    "min_volume_rub": 50_000,           # Мин. дневной оборот в ₽ (0 = не фильтровать по обороту)
 
-    # 3. КРЕДИТНЫЙ РЕЙТИНГ (АКРА / Эксперт РА / НКР / НРА):
-    #    Шкала (от высшего к низшему):
-    #    "AAA", "AA+", "AA", "AA-", "A+", "A", "A-", "BBB+", "BBB", "BBB-",
-    #    "BB+", "BB", "BB-", "B+", "B", "B-", "CCC", "CC", "C", "D"
-    #    Укажите "all" или None, чтобы отключить границу.
-    "min_rating": "BBB+",       # Например: "A-" (инвестиционный грейд) или "BBB+"
-    "max_rating": "all",        # Например: "AA+" или "all" (без верхней границы)
-    "allow_unrated": False,     # False -> исключать облигации без рейтинга; True -> оставлять
+    # === УРОВЕНЬ 3: МОДУЛЬ ТОНКОЙ НАСТРОЙКИ (Доходность, цена, частота купона) ===
+    "use_advanced_filters": False,      # <-- True = включить блок ниже; False = пропустить весь блок
+    "advanced_filters": {
+        "coupon_freq": ["monthly", "quarterly"],  # "all" или список: ["monthly", "quarterly", "semi", "annual"]
+        "min_price_pct": 85.0,          # Мин. чистая цена (% от номинала) или None
+        "max_price_pct": 103.0,         # Макс. чистая цена (% от номинала) или None
+        "min_ytm": 16.0,                # Мин. YTM (% годовых, для fixed) или None
+        "max_ytm": 35.0,                # Макс. YTM (% годовых, для fixed) или None
+        "min_coupon_rate": 15.0,        # Мин. ставка купона к номиналу (%) или None
+        "max_coupon_rate": None,        # Макс. ставка купона к номиналу (%) или None
+        "min_current_coupon_yield": 15.0,  # Мин. текущая купонная доходность к цене (ТКД, %) или None
+        "max_current_coupon_yield": None,  # Макс. текущая купонная доходность к цене (ТКД, %) или None
+    },
 
-    # 4. ТИП КУПОНА:
-    #    "all"     -> Все типы купонов (и фиксированные, и флоатеры)
-    #    "fixed"   -> Только постоянный / фиксированный купон (прогнозируемый доход)
-    #    "floater" -> Только плавающий купон / флоатер (привязан к ставке ЦБ / RUONIA)
-    "coupon_type": "fixed",
-
-    # 5. ПЕРИОДИЧНОСТЬ ВЫПЛАТ КУПОНОВ:
-    #    ["monthly", "quarterly", "semi"] -> Месячные (12/год), квартальные (4/год) и полугодовые (2/год)
-    #    "monthly"   -> Только ежемесячные (12 раз в год)
-    #    "quarterly" -> Только раз в квартал (4 раза в год)
-    #    "semi"      -> Только раз в полгода (2 раза в год)
-    #    "annual"    -> Только раз в год (1 раз в год)
-    #    "all"       -> Любая периодичность выплат
-    "coupon_freq": ["monthly", "quarterly"],
-
-    # 6. ТИП ЭМИТЕНТА:
-    #    "all"        -> Все типы бумаг
-    #    "corporate"  -> Только корпоративные облигации компаний
-    #    "ofz"        -> Только государственные ОФЗ
-    #    "municipal"  -> Только муниципальные и региональные (субъекты РФ)
-    "issuer_type": "corporate",
-
-    # 7. СРОК ДО ПОГАШЕНИЯ (в днях):
-    #    550 дней ~ 18 месяцев под покупку квартиры в Москве
-    "min_days_to_mat": 365,
-    "max_days_to_mat": 1800,
-
-    # 8. ЧИСТАЯ ЦЕНА (% от номинала):
-    "max_price_pct": 101.0,
-    "min_price_pct": 80.0,
-
-    # 9. АМОРТИЗАЦИЯ И ОФЕРТА:
-    #    "no"  -> СТРОГО БЕЗ амортизации (включая будущую по графику) и БЕЗ оферты
-    #    "yes" -> Только с амортизацией / только с офертой
-    #    "any" -> Не важно
-    "has_amortization": "no",
-    "has_offer": "no",
-
-    # 10. ДОХОДНОСТЬ К ПОГАШЕНИЮ (YTM, % годовых) — применяется только для fixed:
-    "min_ytm": 16.0,
-    "max_ytm": 28.0,
-
-    # 11. КУПОННАЯ ДОХОДНОСТЬ (% годовых):
-    #     a) Ставка купона к номиналу (COUPONPERCENT), % годовых
-    "min_coupon_rate": 16.0,
-    "max_coupon_rate": 35.0,
-
-    #     b) Текущая купонная доходность к рыночной цене покупки (ТКД), % годовых
-    "min_current_coupon_yield": 16.0,
-    "max_current_coupon_yield": 45.0,
-
-    # 12. ЛИКВИДНОСТЬ (дневной объем торгов, ₽):
-    "min_volume_rub": 200_000,
+    # === СЕТЕВЫЕ НАСТРОЙКИ ===
+    "proxy": None,                      # Например: "socks5h://127.0.0.1:1080" или None
 }
 # ==============================================================================
 
@@ -129,7 +72,8 @@ BOARDS_MAPPING = {
     "TQOB": "ОФЗ",
     "TQCB": "Корпоративная",
     "TQIR": "Муниципальная",
-    "TQOD": "Муниципальная"
+    "TQOD": "Муниципальная",
+    "TQOY": "Корпоративная (ВДО/Квал)"
 }
 
 RATING_SCALE = [
@@ -159,17 +103,12 @@ SORT_OPTIONS_MAP = {
 
 
 def normalize_rating_code(raw_rating):
-    """
-    Приводит строку рейтинга от АКРА / Эксперт РА / НКР / НРА (например, 'ruA+', 'A+(RU)', 'AA-.ru')
-    к единому стандарту 'AAA', 'AA+', 'A-', 'BBB+' и т.д.
-    """
     if raw_rating is None or (isinstance(raw_rating, float) and pd.isna(raw_rating)):
         return None
     s = str(raw_rating).upper().strip()
     if not s or s in ["NONE", "NAN", "NULL", "—", "-", "Н/Д", "N/A"]:
         return None
-    # Очищаем маркеры национальных шкал
-    s = re.sub(r"\(RU\)|\|RU\||\.RU|^RU", "", s)
+    s = re.sub(r"\(RU\)|\|RU\||\.RU |^RU", "", s)
     s = s.replace(" ", "")
     match = re.search(r"(AAA|AA[+-]?|A[+-]?|BBB[+-]?|BB[+-]?|B[+-]?|CCC[+-]?|CC|C|SD|RD|D)", s)
     if match:
@@ -179,10 +118,39 @@ def normalize_rating_code(raw_rating):
     return None
 
 
-def fetch_moex_bonds_data():
-    """Загружает актуальный срез всех секций облигаций с Мосбиржи."""
+def build_session(proxy=None):
+    import urllib3
+    from requests.adapters import HTTPAdapter
+    from urllib3.util.retry import Retry
+
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    session = requests.Session()
+    session.verify = False
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Connection": "keep-alive"
+    })
+    retries = Retry(
+        total=3,
+        backoff_factor=0.8,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET"]
+    )
+    adapter = HTTPAdapter(max_retries=retries)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+
+    if proxy:
+        session.proxies.update({"http": proxy, "https": proxy})
+    return session
+
+
+def fetch_moex_bonds_data(proxy=None):
     all_rows = []
-    headers = {"User-Agent": "Mozilla/5.0"}
+    errors = []
+    session = build_session(proxy=proxy)
 
     for board in BOARDS_MAPPING.keys():
         url = (
@@ -190,8 +158,9 @@ def fetch_moex_bonds_data():
             f"?iss.meta=off&iss.only=securities,marketdata"
         )
         try:
-            r = requests.get(url, headers=headers, timeout=15)
+            r = session.get(url, timeout=25)
             if r.status_code != 200:
+                errors.append(f"{board}: HTTP {r.status_code}")
                 continue
             data = r.json()
             sec_block = data.get("securities", {})
@@ -202,30 +171,25 @@ def fetch_moex_bonds_data():
             md_df = pd.DataFrame(md_block["data"], columns=md_block["columns"])
             merged = pd.merge(sec_df, md_df, on="SECID", suffixes=("", "_md"))
             all_rows.append(merged)
-        except Exception:
+        except Exception as e:
+            errors.append(f"{board}: {type(e).__name__} ({e})")
             continue
 
     if not all_rows:
+        if errors:
+            print("Диагностика сетевой ошибки MOEX:")
+            for err in errors:
+                print(f"  - {err}")
         return pd.DataFrame()
 
-    return pd.concat(all_rows, ignore_index=True)
+    combined = pd.concat(all_rows, ignore_index=True)
+    return combined.drop_duplicates(subset=["SECID"], keep="first")
 
 
-def fetch_public_ratings_map():
-    """
-    Загружает открытые кредитные рейтинги облигаций РФ из публичных источников:
-    1) Smart-Lab (таблица корпоративных облигаций с колонкой рейтинга и ISIN/SECID)
-    2) Smart-Lab ОФЗ / субфедеральные
-    3) Dohod.ru (аналитика облигаций)
-    Возвращает словарь: {SECID_OR_ISIN: {"rating": "A+", "label": "A+", "score": 19}}
-    """
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"
-    }
+def fetch_public_ratings_map(proxy=None):
+    session = build_session(proxy=proxy)
     ratings_map = {}
 
-    # Источник 1: Smart-Lab (открытая сводная таблица облигаций с рейтингами АКРА / Эксперт РА / НКР / НРА)
     smartlab_urls = [
         "https://smart-lab.ru/q/bonds/",
         "https://smart-lab.ru/q/bonds/order_by_val_to_day/desc/page1/",
@@ -235,54 +199,41 @@ def fetch_public_ratings_map():
 
     for url in smartlab_urls:
         try:
-            r = requests.get(url, headers=headers, timeout=12)
+            r = session.get(url, timeout=12)
             if r.status_code != 200 or not r.text:
                 continue
-            html = r.text
-
-            # Извлекаем пары (ISIN/SECID из ссылки /q/bonds/RU000A.../ или ячеек строки <tr>...</tr>)
-            tr_blocks = re.findall(r"<tr[^>]*>(.*?)</tr>", html, flags=re.S | re.I)
+            tr_blocks = re.findall(r"<tr[^>]*>(.*?)</tr>", r.text, flags=re.S | re.I)
             for tr in tr_blocks:
-                # Ищем код бумаги (RU... или SU...) в атрибутах href или тексте
                 sec_match = re.search(r"/q/(?:bonds|ofz|subfed)/([A-Z0-9]{10,14})", tr, flags=re.I)
                 if not sec_match:
-                    sec_match = re.search(r"((?:RU000|SU2|XS0)[A-Z0-9]{7,10})", tr, flags=re.I)
+                    sec_match = re.search(r"\b((?:RU000|SU2|XS0)[A-Z0-9]{7,10})\b", tr, flags=re.I)
                 if not sec_match:
                     continue
 
                 secid = sec_match.group(1).upper()
-
-                # Извлекаем все текстовые ячейки строки
                 tds = re.findall(r"<td[^>]*>(.*?)</td>", tr, flags=re.S | re.I)
                 clean_cells = [re.sub(r"<[^>]+>", " ", td).strip() for td in tds]
 
-                # Ищем ячейку, содержащую кредитный рейтинг (обычно короткая строка вида AAA, AA+, ruA-, BBB+ и т.п.)
                 for cell in clean_cells:
                     c_clean = cell.strip()
                     if 1 <= len(c_clean) <= 14:
-                        # Проверяем, что ячейка похожа именно на рейтинг, а не на название эмитента
                         if re.fullmatch(r"(?:ru|RU)?\s*(?:AAA|AA[+-]?|A[+-]?|BBB[+-]?|BB[+-]?|B[+-]?|CCC[+-]?|CC|C|SD|RD|D)\s*(?:\(RU\)|\.ru)?", c_clean, flags=re.I):
                             norm = normalize_rating_code(c_clean)
                             if norm:
                                 score = RATING_SCORE_MAP[norm]
                                 if secid not in ratings_map or score > ratings_map[secid]["score"]:
-                                    ratings_map[secid] = {
-                                        "rating": norm,
-                                        "label": norm,
-                                        "score": score
-                                    }
+                                    ratings_map[secid] = {"rating": norm, "label": norm, "score": score}
                                 break
         except Exception:
             continue
 
-    # Источник 2 (резервный): Dohod.ru аналитика облигаций
     if len(ratings_map) < 20:
         try:
-            r = requests.get("https://www.dohod.ru/analytic/bonds", headers=headers, timeout=12)
+            r = session.get("https://www.dohod.ru/analytic/bonds", timeout=12)
             if r.status_code == 200 and r.text:
                 tr_blocks = re.findall(r"<tr[^>]*>(.*?)</tr>", r.text, flags=re.S | re.I)
                 for tr in tr_blocks:
-                    sec_match = re.search(r"((?:RU000|SU2|XS0)[A-Z0-9]{7,10})", tr, flags=re.I)
+                    sec_match = re.search(r"\b((?:RU000|SU2|XS0)[A-Z0-9]{7,10})\b", tr, flags=re.I)
                     if not sec_match:
                         continue
                     secid = sec_match.group(1).upper()
@@ -294,11 +245,7 @@ def fetch_public_ratings_map():
                             if norm:
                                 score = RATING_SCORE_MAP[norm]
                                 if secid not in ratings_map or score > ratings_map[secid]["score"]:
-                                    ratings_map[secid] = {
-                                        "rating": norm,
-                                        "label": norm,
-                                        "score": score
-                                    }
+                                    ratings_map[secid] = {"rating": norm, "label": norm, "score": score}
                                 break
         except Exception:
             pass
@@ -306,15 +253,14 @@ def fetch_public_ratings_map():
     return ratings_map
 
 
-def check_bond_schedule_details(secid):
-    """Запрашивает официальный график купонов, амортизации и оферт по конкретной бумаге (MOEX ISS)."""
+def check_bond_schedule_details(secid, proxy=None):
     url = f"https://iss.moex.com/iss/statistics/engines/stock/markets/bonds/bondization/{secid}.json?iss.meta=off"
-    headers = {"User-Agent": "Mozilla/5.0"}
+    session = build_session(proxy=proxy)
     has_amort = False
     has_offer = False
 
     try:
-        r = requests.get(url, headers=headers, timeout=8)
+        r = session.get(url, timeout=10)
         if r.status_code == 200:
             data = r.json()
 
@@ -346,7 +292,6 @@ def check_bond_schedule_details(secid):
 
 
 def normalize_freq_list(freq_arg):
-    """Приводит аргумент частоты купонов к набору допустимых чисел выплат в год."""
     if freq_arg is None or freq_arg == "all":
         return None
 
@@ -376,7 +321,6 @@ def normalize_freq_list(freq_arg):
 
 
 def detect_coupon_type(row):
-    """Определяет тип купона (Плавающий / Постоянный) по полям MOEX ISS API."""
     name = str(row.get("SHORTNAME", "")).upper()
     secid = str(row.get("SECID", "")).upper()
     full_name = str(row.get("NAME", "")).upper()
@@ -401,7 +345,6 @@ def detect_coupon_type(row):
 
 
 def apply_sorting(df, sort_by, sort_order):
-    """Выполняет сортировку отфильтрованного датафрейма по выбранному критерию и направлению."""
     if df.empty:
         return df
 
@@ -427,101 +370,49 @@ def apply_sorting(df, sort_by, sort_order):
     )
 
 
-def screen_moex_bonds(
-    issuer_type=CONFIG["issuer_type"],
-    min_days_to_mat=CONFIG["min_days_to_mat"],
-    max_days_to_mat=CONFIG["max_days_to_mat"],
-    coupon_freq=CONFIG["coupon_freq"],
-    coupon_type=CONFIG["coupon_type"],
-    min_rating=CONFIG["min_rating"],
-    max_rating=CONFIG["max_rating"],
-    allow_unrated=CONFIG["allow_unrated"],
-    has_amortization=CONFIG["has_amortization"],
-    has_offer=CONFIG["has_offer"],
-    max_price_pct=CONFIG["max_price_pct"],
-    min_price_pct=CONFIG["min_price_pct"],
-    min_ytm=CONFIG["min_ytm"],
-    max_ytm=CONFIG["max_ytm"],
-    min_coupon_rate=CONFIG["min_coupon_rate"],
-    max_coupon_rate=CONFIG["max_coupon_rate"],
-    min_current_coupon_yield=CONFIG["min_current_coupon_yield"],
-    max_current_coupon_yield=CONFIG["max_current_coupon_yield"],
-    min_volume_rub=CONFIG["min_volume_rub"],
-    sort_by=CONFIG["sort_by"],
-    sort_order=CONFIG["sort_order"],
-    output_mode=CONFIG["output_mode"],
-    output_filename=CONFIG["output_filename"]
-):
-    output_mode = str(output_mode).lower()
+def screen_moex_bonds(cfg=None):
+    c = CONFIG.copy()
+    if cfg:
+        c.update(cfg)
+
+    output_mode = str(c["output_mode"]).lower()
     show_terminal = output_mode in ["terminal", "both"]
     save_file = output_mode in ["file", "both"]
-    ct = str(coupon_type).lower()
+    show_funnel = bool(c.get("show_funnel", True))
+    proxy = c.get("proxy")
+
+    ct = str(c["coupon_type"]).lower()
     is_floater_search = ct in ["floater", "плавающий", "флоатер"]
 
-    min_rat_norm = None if (not min_rating or str(min_rating).lower() == "all") else normalize_rating_code(min_rating)
-    max_rat_norm = None if (not max_rating or str(max_rating).lower() == "all") else normalize_rating_code(max_rating)
-    min_rat_score = RATING_SCORE_MAP[min_rat_norm] if min_rat_norm else None
-    max_rat_score = RATING_SCORE_MAP[max_rat_norm] if max_rat_norm else None
-
-    rating_filter_active = (min_rat_score is not None) or (max_rat_score is not None) or (not allow_unrated)
-
-    if not rating_filter_active:
-        rating_desc = "ЛЮБОЙ (фильтр отключен)"
-    else:
-        low_txt = f"от {min_rat_norm}" if min_rat_norm else "от D"
-        high_txt = f"до {max_rat_norm}" if max_rat_norm else "до AAA"
-        unrated_txt = "включая без рейтинга" if allow_unrated else "строго с рейтингом"
-        rating_desc = f"{low_txt} {high_txt} ({unrated_txt})"
-
-    effective_sort_by = str(sort_by).lower()
+    effective_sort_by = str(c["sort_by"]).lower()
     if is_floater_search and effective_sort_by == "ytm":
         effective_sort_by = "tkd"
 
     _, sort_desc = SORT_OPTIONS_MAP.get(effective_sort_by, ("YIELD", "Доходность к погашению (YTM, %)"))
-    order_desc = "по возрастанию (от меньшего к меньшему)" if str(sort_order).lower() == "asc" else "по убыванию (от большего к меньшему)"
-
-    freq_counts = normalize_freq_list(coupon_freq)
-    if freq_counts is None:
-        freq_desc = "ЛЮБЫЕ (месяц, квартал, полгода, год)"
-    else:
-        desc_map = {12: "ежемесячно (12)", 4: "квартал (4)", 2: "полгода (2)", 1: "раз в год (1)"}
-        freq_desc = ", ".join([desc_map.get(c, f"{c} раз/год") for c in sorted(freq_counts, reverse=True)])
+    order_desc = "по возрастанию" if str(c["sort_order"]).lower() == "asc" else "по убыванию"
+    use_adv = bool(c.get("use_advanced_filters", False))
+    adv = c.get("advanced_filters", {})
 
     if show_terminal:
         print("=" * 88)
-        print("🔍 СКРИНЕР ОБЛИГАЦИЙ МОСБИРЖИ (ISS MOEX API) v11")
-        print("Параметры фильтрации и сортировки:")
-        print(f" • Сортировка:            {sort_desc} — {order_desc}")
-        print(f" • Кредитный рейтинг:     {rating_desc}")
-        print(f" • Эмитенты:              {str(issuer_type).upper()}")
-        print(f" • Срок погашения:        от {min_days_to_mat} до {max_days_to_mat} дней (~{max_days_to_mat//30} мес.)")
-        print(f" • Выплаты купона:        {freq_desc}")
-        print(f" • Тип купона:            {str(coupon_type).upper()}")
-        print(f" • Амортизация:           {str(has_amortization).upper()} | Оферта: {str(has_offer).upper()}")
-        print(f" • Чистая цена:           от {min_price_pct}% до {max_price_pct}% от номинала")
-        if is_floater_search:
-            print(" • Режим флоатера:        YTM отключен (у флоатеров YTM на бирже = 0%)")
-        else:
-            print(f" • YTM (к погашению):     от {min_ytm}% до {max_ytm}%")
-        print(f" • Ставка купона (ном.):  от {min_coupon_rate}% до {max_coupon_rate}%")
-        print(f" • Текущая купон. дох-ть: от {min_current_coupon_yield}% до {max_current_coupon_yield}%")
-        print(f" • Мин. объем торгов:     {min_volume_rub:,.0f} ₽")
+        print("🔍 СКРИНЕР ОБЛИГАЦИЙ МОСБИРЖИ (ISS MOEX API) v13")
+        print(f" • Сортировка:            {sort_desc} ({order_desc})")
+        print(f" • Уровень 1 (База):      Эмитент={c['issuer_type']} | Купон={c['coupon_type']} | Срок={c['min_days_to_mat']}..{c['max_days_to_mat']} дн. | Оферта={c['has_offer']} | Аморт={c['has_amortization']}")
+        print(f" • Уровень 2 (Качество):  Рейтинг={c['min_rating']}..{c['max_rating']} (без рейтинга: {c['allow_unrated']}) | Мин. оборот={c['min_volume_rub']:,.0f} ₽")
+        print(f" • Уровень 3 (Доп. блок): {'ВКЛЮЧЕН' if use_adv else 'ВЫКЛЮЧЕН (обзорный режим)'}")
         print("=" * 88)
 
-    raw_df = fetch_moex_bonds_data()
+    raw_df = fetch_moex_bonds_data(proxy=proxy)
     if raw_df.empty:
         if show_terminal:
             print("Не удалось получить данные с Мосбиржи. Проверьте интернет-соединение.")
         return pd.DataFrame()
 
     if show_terminal:
-        print("Загружаем актуальные кредитные рейтинги (АКРА / Эксперт РА / НКР / НРА)...")
-    public_ratings = fetch_public_ratings_map()
-    if show_terminal:
-        print(f"Загружено рейтингов из открытой базы: {len(public_ratings)} шт.")
+        print("Загружаем кредитные рейтинги (АКРА / Эксперт РА / НКР / НРА)...")
+    public_ratings = fetch_public_ratings_map(proxy=proxy)
 
     df = raw_df.copy()
-
     num_cols = [
         "YIELD", "VALTODAY", "PREVPRICE", "ACCRUEDINT", "LAST",
         "COUPONPERCENT", "COUPONVALUE", "COUPONPERIOD", "INITIALFACEVALUE", "FACEVALUE", "LOTVALUE"
@@ -530,6 +421,7 @@ def screen_moex_bonds(
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
 
+    df["VALTODAY"] = df["VALTODAY"].fillna(0)
     df["ISSUER_TYPE"] = df["BOARDID"].map(BOARDS_MAPPING).fillna("Корпоративная")
     df["MATDATE"] = pd.to_datetime(df["MATDATE"], errors="coerce")
     today = pd.Timestamp.today()
@@ -577,13 +469,11 @@ def screen_moex_bonds(
         if pd.notnull(init_fv) and pd.notnull(curr_fv) and curr_fv < init_fv:
             return True
         name = str(row.get("SHORTNAME", "")).upper()
-        if "АМОРТ" in name or "-АМ" in name:
-            return True
-        return False
+        return ("АМОРТ" in name) or ("-АМ" in name)
 
     df["HAS_AMORT"] = df.apply(check_initial_amort, axis=1)
 
-    offer_cols = [c for c in ["OFFERDATE", "BUYBACKDATE"] if c in df.columns]
+    offer_cols = [c_name for c_name in ["OFFERDATE", "BUYBACKDATE"] if c_name in df.columns]
     if offer_cols:
         df["HAS_OFFER"] = df[offer_cols[0]].notna() & (df[offer_cols[0]] != "") & (df[offer_cols[0]] != "0000-00-00")
     else:
@@ -599,67 +489,130 @@ def screen_moex_bonds(
         return f"{years} г. {months} мес." if years > 0 else f"{months} мес."
 
     df["TERM_STR"] = df["DAYS_TO_MAT"].apply(format_term)
+    funnel = [f"Всего на бирже: {len(df)}"]
 
-    mask = pd.Series(True, index=df.index)
+    # ==========================================================================
+    # УРОВЕНЬ 1: БАЗОВЫЕ ПАРАМЕТРЫ ВЫПУСКА (Эмитент, Купон, Срок, Первичная Оферта/Аморт)
+    # ==========================================================================
+    mask_l1 = pd.Series(True, index=df.index)
 
-    it = str(issuer_type).lower()
+    it = str(c["issuer_type"]).lower()
     if it == "ofz":
-        mask = mask & (df["ISSUER_TYPE"] == "ОФЗ")
+        mask_l1 &= (df["ISSUER_TYPE"] == "ОФЗ")
     elif it in ["municipal", "mun", "муниципальные", "муниципальная"]:
-        mask = mask & (df["ISSUER_TYPE"] == "Муниципальная")
+        mask_l1 &= (df["ISSUER_TYPE"] == "Муниципальная")
     elif it in ["corporate", "corp", "корпоративные", "корпоративная"]:
-        mask = mask & (df["ISSUER_TYPE"] == "Корпоративная")
-
-    mask = mask & (df["DAYS_TO_MAT"] >= min_days_to_mat) & (df["DAYS_TO_MAT"] <= max_days_to_mat)
-
-    if freq_counts is not None:
-        mask = mask & (df["PAYMENTS_PER_YEAR"].isin(freq_counts))
+        mask_l1 &= df["ISSUER_TYPE"].str.startswith("Корпоративная")
 
     if ct in ["fixed", "постоянный", "фиксированный"]:
-        mask = mask & (df["COUPON_TYPE_NAME"] == "Постоянный / Фиксированный")
+        mask_l1 &= (df["COUPON_TYPE_NAME"] == "Постоянный / Фиксированный")
     elif is_floater_search:
-        mask = mask & (df["COUPON_TYPE_NAME"] == "Плавающий")
+        mask_l1 &= (df["COUPON_TYPE_NAME"] == "Плавающий")
 
-    mask = mask & (df["CLEAN_PRICE_PCT"] <= max_price_pct) & (df["CLEAN_PRICE_PCT"] >= min_price_pct)
-    mask = mask & (df["VALTODAY"] >= min_volume_rub)
+    if c["min_days_to_mat"] is not None:
+        mask_l1 &= (df["DAYS_TO_MAT"] >= c["min_days_to_mat"])
+    if c["max_days_to_mat"] is not None:
+        mask_l1 &= (df["DAYS_TO_MAT"] <= c["max_days_to_mat"])
 
-    if not is_floater_search:
-        mask = mask & (df["YIELD"] >= min_ytm) & (df["YIELD"] <= max_ytm)
+    ha = str(c["has_amortization"]).lower()
+    ho = str(c["has_offer"]).lower()
+    if ha in ["no", "false", "нет", "без"]:
+        mask_l1 &= (~df["HAS_AMORT"])
+    elif ha in ["yes", "true", "да", "с"]:
+        mask_l1 &= df["HAS_AMORT"]
 
-    if is_floater_search:
-        has_known_coupon = df["COUPONPERCENT"].notna() & (df["COUPONPERCENT"] > 0)
-        if min_coupon_rate is not None:
-            mask = mask & (~has_known_coupon | (df["COUPONPERCENT"] >= min_coupon_rate))
-        if max_coupon_rate is not None:
-            mask = mask & (~has_known_coupon | (df["COUPONPERCENT"] <= max_coupon_rate))
-        if min_current_coupon_yield is not None:
-            mask = mask & (~has_known_coupon | (df["CURRENT_COUPON_YIELD"] >= min_current_coupon_yield))
-        if max_current_coupon_yield is not None:
-            mask = mask & (~has_known_coupon | (df["CURRENT_COUPON_YIELD"] <= max_current_coupon_yield))
+    if ho in ["no", "false", "нет", "без"]:
+        mask_l1 &= (~df["HAS_OFFER"])
+    elif ho in ["yes", "true", "да", "с"]:
+        mask_l1 &= df["HAS_OFFER"]
+
+    df_l1 = df[mask_l1].copy()
+    funnel.append(f"Уровень 1 (База): {len(df_l1)}")
+
+    # ==========================================================================
+    # УРОВЕНЬ 2: КАЧЕСТВО (РЕЙТИНГ) И ЛИКВИДНОСТЬ
+    # ==========================================================================
+    mask_l2 = pd.Series(True, index=df_l1.index)
+
+    if c["min_volume_rub"] is not None and c["min_volume_rub"] > 0:
+        mask_l2 &= (df_l1["VALTODAY"] >= c["min_volume_rub"])
+
+    min_rat_norm = None if (not c["min_rating"] or str(c["min_rating"]).lower() == "all") else normalize_rating_code(c["min_rating"])
+    max_rat_norm = None if (not c["max_rating"] or str(c["max_rating"]).lower() == "all") else normalize_rating_code(c["max_rating"])
+    min_rat_score = RATING_SCORE_MAP[min_rat_norm] if min_rat_norm else None
+    max_rat_score = RATING_SCORE_MAP[max_rat_norm] if max_rat_norm else None
+    rating_filter_active = (min_rat_score is not None) or (max_rat_score is not None) or (not c["allow_unrated"])
+
+    if rating_filter_active and not df_l1.empty:
+        if len(public_ratings) == 0 and it != "ofz":
+            if show_terminal:
+                print("⚠️ Внешний источник рейтингов недоступен — фильтр по рейтингу пропущен.")
+        else:
+            has_rat = df_l1["RATING_SCORE"] > 0
+            rat_cond = pd.Series(True, index=df_l1.index)
+            if min_rat_score is not None:
+                rat_cond &= (df_l1["RATING_SCORE"] >= min_rat_score)
+            if max_rat_score is not None:
+                rat_cond &= (df_l1["RATING_SCORE"] <= max_rat_score)
+            mask_l2 &= (~has_rat | rat_cond) if c["allow_unrated"] else (has_rat & rat_cond)
+
+    df_l2 = df_l1[mask_l2].copy()
+    funnel.append(f"Уровень 2 (Рейтинг/Объём): {len(df_l2)}")
+
+    # ==========================================================================
+    # УРОВЕНЬ 3: МОДУЛЬ ТОНКОЙ НАСТРОЙКИ (Если use_advanced_filters == True)
+    # ==========================================================================
+    if use_adv and not df_l2.empty:
+        mask_l3 = pd.Series(True, index=df_l2.index)
+
+        freq_counts = normalize_freq_list(adv.get("coupon_freq", "all"))
+        if freq_counts is not None:
+            mask_l3 &= df_l2["PAYMENTS_PER_YEAR"].isin(freq_counts)
+
+        if adv.get("min_price_pct") is not None:
+            mask_l3 &= (df_l2["CLEAN_PRICE_PCT"] >= adv["min_price_pct"])
+        if adv.get("max_price_pct") is not None:
+            mask_l3 &= (df_l2["CLEAN_PRICE_PCT"] <= adv["max_price_pct"])
+
+        is_floater_row = df_l2["COUPON_TYPE_NAME"] == "Плавающий"
+        if not is_floater_search:
+            if adv.get("min_ytm") is not None:
+                cond_min = (df_l2["YIELD"] >= adv["min_ytm"])
+                mask_l3 &= (cond_min | is_floater_row) if ct == "all" else cond_min
+            if adv.get("max_ytm") is not None:
+                cond_max = (df_l2["YIELD"] <= adv["max_ytm"])
+                mask_l3 &= (cond_max | is_floater_row) if ct == "all" else cond_max
+
+        has_known_coupon = df_l2["COUPONPERCENT"].notna() & (df_l2["COUPONPERCENT"] > 0)
+        if adv.get("min_coupon_rate") is not None:
+            c_min = (df_l2["COUPONPERCENT"] >= adv["min_coupon_rate"])
+            mask_l3 &= (~has_known_coupon | c_min) if (is_floater_search or ct == "all") else c_min
+        if adv.get("max_coupon_rate") is not None:
+            c_max = (df_l2["COUPONPERCENT"] <= adv["max_coupon_rate"])
+            mask_l3 &= (~has_known_coupon | c_max) if (is_floater_search or ct == "all") else c_max
+
+        if adv.get("min_current_coupon_yield") is not None:
+            tkd_min = (df_l2["CURRENT_COUPON_YIELD"] >= adv["min_current_coupon_yield"])
+            mask_l3 &= (~has_known_coupon | tkd_min) if (is_floater_search or ct == "all") else tkd_min
+        if adv.get("max_current_coupon_yield") is not None:
+            tkd_max = (df_l2["CURRENT_COUPON_YIELD"] <= adv["max_current_coupon_yield"])
+            mask_l3 &= (~has_known_coupon | tkd_max) if (is_floater_search or ct == "all") else tkd_max
+
+        candidates = df_l2[mask_l3].copy()
+        funnel.append(f"Уровень 3 (Доходность/Цена): {len(candidates)}")
     else:
-        if min_coupon_rate is not None:
-            mask = mask & (df["COUPONPERCENT"] >= min_coupon_rate)
-        if max_coupon_rate is not None:
-            mask = mask & (df["COUPONPERCENT"] <= max_coupon_rate)
-        if min_current_coupon_yield is not None:
-            mask = mask & (df["CURRENT_COUPON_YIELD"] >= min_current_coupon_yield)
-        if max_current_coupon_yield is not None:
-            mask = mask & (df["CURRENT_COUPON_YIELD"] <= max_current_coupon_yield)
+        candidates = df_l2.copy()
 
-    candidates = df[mask].copy()
-
-    ha = str(has_amortization).lower()
-    ho = str(has_offer).lower()
-
+    # ==========================================================================
+    # ГЛУБОКАЯ ПРОВЕРКА ГРАФИКА (bondization) ПО ОСТАВШИМСЯ КАНДИДАТАМ
+    # ==========================================================================
     if not candidates.empty and (ha != "any" or ho != "any"):
         if show_terminal:
-            print(f"Проверяем официальный график амортизации и оферт по {len(candidates)} кандидатам...")
-
+            print(f"Сверяем официальный график амортизации и оферт по {len(candidates)} кандидатам...")
         secids = candidates["SECID"].unique().tolist()
         schedule_map = {}
-
         with ThreadPoolExecutor(max_workers=10) as executor:
-            futures = {executor.submit(check_bond_schedule_details, s): s for s in secids}
+            futures = {executor.submit(check_bond_schedule_details, s, proxy): s for s in secids}
             for future in as_completed(futures):
                 s_id, fut_amort, fut_offer = future.result()
                 schedule_map[s_id] = (fut_amort, fut_offer)
@@ -673,68 +626,53 @@ def screen_moex_bonds(
                 if fut_offer:
                     candidates.at[idx, "HAS_OFFER"] = True
 
-    final_mask = pd.Series(True, index=candidates.index)
+        sched_mask = pd.Series(True, index=candidates.index)
+        if ha in ["no", "false", "нет", "без"]:
+            sched_mask &= (~candidates["HAS_AMORT"])
+        elif ha in ["yes", "true", "да", "с"]:
+            sched_mask &= candidates["HAS_AMORT"]
 
-    if ha in ["no", "false", "нет", "без"]:
-        final_mask = final_mask & (~candidates["HAS_AMORT"])
-    elif ha in ["yes", "true", "да", "с"]:
-        final_mask = final_mask & (candidates["HAS_AMORT"])
+        if ho in ["no", "false", "нет", "без"]:
+            sched_mask &= (~candidates["HAS_OFFER"])
+        elif ho in ["yes", "true", "да", "с"]:
+            sched_mask &= candidates["HAS_OFFER"]
 
-    if ho in ["no", "false", "нет", "без"]:
-        final_mask = final_mask & (~candidates["HAS_OFFER"])
-    elif ho in ["yes", "true", "да", "с"]:
-        final_mask = final_mask & (candidates["HAS_OFFER"])
+        filtered = candidates[sched_mask].copy()
+        funnel.append(f"Сверка графика (Итог): {len(filtered)}")
+    else:
+        filtered = candidates.copy()
 
-    # Применяем фильтр по кредитному рейтингу
-    if rating_filter_active and not candidates.empty:
-        if len(public_ratings) == 0 and it != "ofz":
-            if show_terminal:
-                print("⚠️ Внимание: внешний источник рейтингов временно недоступен — фильтр по рейтингу пропущен, чтобы не обнулять выдачу.")
-        else:
-            has_rat = candidates["RATING_SCORE"] > 0
-            rat_cond = pd.Series(True, index=candidates.index)
+    filtered = apply_sorting(filtered, effective_sort_by, c["sort_order"])
 
-            if min_rat_score is not None:
-                rat_cond = rat_cond & (candidates["RATING_SCORE"] >= min_rat_score)
-            if max_rat_score is not None:
-                rat_cond = rat_cond & (candidates["RATING_SCORE"] <= max_rat_score)
-
-            if allow_unrated:
-                final_mask = final_mask & (~has_rat | rat_cond)
-            else:
-                final_mask = final_mask & has_rat & rat_cond
-
-    filtered = candidates[final_mask].copy()
-    filtered = apply_sorting(filtered, effective_sort_by, sort_order)
-
-    # ---------------------------------------------------------
-    # ВЫВОД В ТЕРМИНАЛ
-    # ---------------------------------------------------------
     if show_terminal:
+        if show_funnel:
+            print("📊 Воронка отбора: " + "  →  ".join(funnel))
         print(f"\nНайдено подходящих облигаций: {len(filtered)}\n" + "-" * 88)
         if filtered.empty:
-            print("По заданным критериям ничего не найдено. Попробуйте смягчить фильтры в CONFIG.")
+            print("По заданным критериям ничего не найдено. Ослабьте шаг воронки, на котором список обнулился.")
         else:
             for _, row in filtered.iterrows():
                 icon = "🏛️" if row["ISSUER_TYPE"] == "ОФЗ" else ("🏙️" if row["ISSUER_TYPE"] == "Муниципальная" else "🏢")
                 amort_tag = " [Аморт: ДА]" if row["HAS_AMORT"] else ""
                 offer_tag = " [Оферта: ДА]" if row["HAS_OFFER"] else ""
 
-                ytm_str = f"{row['YIELD']:>5.2f} %" if pd.notnull(row['YIELD']) and row['YIELD'] > 0 else "Флоатер"
-                cp_str = f"{row['COUPONPERCENT']:>5.2f}%" if pd.notnull(row['COUPONPERCENT']) and row['COUPONPERCENT'] > 0 else "Расч. по КС"
+                ytm_str = f"{row['YIELD']:>5.2f} %" if pd.notnull(row['YIELD']) and row['YIELD'] > 0 else "—"
+                cp_str = f"{row['COUPONPERCENT']:>5.2f}%" if pd.notnull(row['COUPONPERCENT']) and row['COUPONPERCENT'] > 0 else "—"
                 tkd_str = f"{row['CURRENT_COUPON_YIELD']:>5.2f}%" if pd.notnull(row['CURRENT_COUPON_YIELD']) and row['CURRENT_COUPON_YIELD'] > 0 else "—"
                 val_str = f"{row['COUPONVALUE']:>6.2f} ₽" if pd.notnull(row['COUPONVALUE']) and row['COUPONVALUE'] > 0 else "—"
+                price_str = f"{row['CLEAN_PRICE_PCT']:>6.2f} %" if pd.notnull(row['CLEAN_PRICE_PCT']) else "   —  "
                 rat_str = row.get("RATING_LABEL", "Нет рейтинга")
 
-                print(f"{icon} {row['SHORTNAME']:<24} Рейтинг: {rat_str:<14} Цена: {row['CLEAN_PRICE_PCT']:>6.2f} %   YTM: {ytm_str}")
+                print(f"{icon} {str(row['SHORTNAME']):<24} Рейтинг: {rat_str:<14} Цена: {price_str}   YTM: {ytm_str}")
                 mat_d = row['MATDATE'].strftime('%d.%m.%Y') if pd.notnull(row['MATDATE']) else '—'
                 print(f"   {row['SECID']:<24} Срок: {row['TERM_STR']:<12} Погашение: {mat_d:<10} Объем: {row['VALTODAY']:>10,.0f} ₽")
-                print(f"   Ставка купона: {cp_str} | ТКД (к цене): {tkd_str} | Выплата: {val_str} | Выплат: {row['FREQ_STR']} | НКД: {row['ACCRUEDINT']:.2f} ₽{amort_tag}{offer_tag}")
+                print(f"   Ставка купона: {cp_str} | ТКД: {tkd_str} | Выплата: {val_str} | Выплат: {row['FREQ_STR']} | НКД: {row['ACCRUEDINT'] if pd.notnull(row['ACCRUEDINT']) else 0:.2f} ₽{amort_tag}{offer_tag}")
                 print("-" * 88)
 
-    # ---------------------------------------------------------
-    # ВЫВОД В EXCEL
-    # ---------------------------------------------------------
+    if save_file and not HAS_OPENPYXL:
+        print("⚠️ Библиотека openpyxl не установлена (pip3 install openpyxl). Сохранение в Excel пропущено.")
+        save_file = False
+
     if save_file:
         export_cols = {
             "ISSUER_TYPE": "Тип эмитента",
@@ -777,7 +715,6 @@ def screen_moex_bonds(
 
         headers = list(final_df.columns)
         ws.append(headers)
-
         for cell in ws[1]:
             cell.font = header_font
             cell.fill = header_fill
@@ -824,67 +761,28 @@ def screen_moex_bonds(
             max_len = max(len(str(cell.value or '')) for cell in col[:150])
             ws.column_dimensions[col_letter].width = max(max_len + 3, 12)
 
-        wb.save(output_filename)
-        if show_terminal:
-            print(f"Таблица сохранена в файл: {output_filename}")
-        else:
-            print(f"Готово! Результаты поиска сохранены в: {output_filename}")
+        wb.save(c["output_filename"])
+        print(f"Таблица сохранена в файл: {c['output_filename']}")
 
     return filtered
 
 
 def parse_cli_args():
-    parser = argparse.ArgumentParser(description="Скринер облигаций Мосбиржи v11 (с фильтром по кредитному рейтингу)")
+    parser = argparse.ArgumentParser(description="Скринер облигаций Мосбиржи v13")
     parser.add_argument("-o", "--output", choices=["terminal", "file", "both"], default=CONFIG["output_mode"], help="Режим вывода")
-    parser.add_argument(
-        "-s", "--sort",
-        choices=list(SORT_OPTIONS_MAP.keys()),
-        default=CONFIG["sort_by"],
-        help="Поле сортировки: ytm, tkd, coupon_rate, coupon_rub, maturity, price, volume, nkd, freq, rating, smart"
-    )
-    parser.add_argument(
-        "--order",
-        choices=["desc", "asc"],
-        default=CONFIG["sort_order"],
-        help="Направление сортировки: desc (по убыванию), asc (по возрастанию)"
-    )
-    parser.add_argument("--min-rating", type=str, default=CONFIG["min_rating"], help="Мин. кредитный рейтинг (например, A-, BBB+, AA) или all")
-    parser.add_argument("--max-rating", type=str, default=CONFIG["max_rating"], help="Макс. кредитный рейтинг (например, AA+) или all")
-    parser.add_argument("--allow-unrated", action="store_true", default=CONFIG["allow_unrated"], help="Разрешить бумаги без кредитного рейтинга")
-    parser.add_argument("-t", "--type", choices=["all", "ofz", "municipal", "corporate"], default=CONFIG["issuer_type"], help="Тип эмитента")
-    parser.add_argument("--min-days", type=int, default=CONFIG["min_days_to_mat"], help="Мин. дней до погашения")
-    parser.add_argument("--max-days", type=int, default=CONFIG["max_days_to_mat"], help="Макс. дней до погашения")
-    parser.add_argument("-p", "--max-price", type=float, default=CONFIG["max_price_pct"], help="Макс. цена в % от номинала")
-    parser.add_argument("-f", "--freq", default=None, help="Периодичность купонов (monthly, quarterly, semi или через запятую)")
-    parser.add_argument("-c", "--coupon-type", choices=["all", "fixed", "floater"], default=CONFIG["coupon_type"], help="Тип купона (fixed/floater/all)")
-    parser.add_argument("--min-coupon", type=float, default=CONFIG["min_coupon_rate"], help="Мин. ставка купона к номиналу (%)")
-    parser.add_argument("--min-tkd", type=float, default=CONFIG["min_current_coupon_yield"], help="Мин. текущая купонная доходность к цене (%)")
-    parser.add_argument("--amort", choices=["any", "yes", "no"], default=CONFIG["has_amortization"], help="Амортизация (any/yes/no)")
-    parser.add_argument("--offer", choices=["any", "yes", "no"], default=CONFIG["has_offer"], help="Оферта (any/yes/no)")
+    parser.add_argument("-s", "--sort", choices=list(SORT_OPTIONS_MAP.keys()), default=CONFIG["sort_by"], help="Поле сортировки")
+    parser.add_argument("--order", choices=["desc", "asc"], default=CONFIG["sort_order"], help="Направление сортировки")
+    parser.add_argument("--adv", action="store_true", default=CONFIG["use_advanced_filters"], help="Активировать блок тонких фильтров (Уровень 3)")
     parser.add_argument("--filename", type=str, default=CONFIG["output_filename"], help="Имя выходного Excel файла")
-
     args = parser.parse_args()
-    freq = args.freq if args.freq is not None else CONFIG["coupon_freq"]
 
-    screen_moex_bonds(
-        issuer_type=args.type,
-        min_days_to_mat=args.min_days,
-        max_days_to_mat=args.max_days,
-        max_price_pct=args.max_price,
-        coupon_freq=freq,
-        coupon_type=args.coupon_type,
-        min_rating=args.min_rating,
-        max_rating=args.max_rating,
-        allow_unrated=args.allow_unrated,
-        min_coupon_rate=args.min_coupon,
-        min_current_coupon_yield=args.min_tkd,
-        has_amortization=args.amort,
-        has_offer=args.offer,
-        sort_by=args.sort,
-        sort_order=args.order,
-        output_mode=args.output,
-        output_filename=args.filename
-    )
+    screen_moex_bonds({
+        "output_mode": args.output,
+        "sort_by": args.sort,
+        "sort_order": args.order,
+        "use_advanced_filters": args.adv,
+        "output_filename": args.filename
+    })
 
 
 if __name__ == "__main__":
