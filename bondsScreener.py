@@ -28,38 +28,38 @@ except ImportError:
 # ==============================================================================
 CONFIG = {
     # === ВЫВОД И СОРТИРОВКА ===
-    "output_mode": "file",              # "terminal", "file", "both"
+    "output_mode": "terminal",              # "terminal", "file", "both"
     "output_filename": "screened_bonds.xlsx",
     "sort_by": "ytm",                   # "ytm", "tkd", "coupon_rate", "rating", "maturity", "price", "volume", "smart"
     "sort_order": "desc",               # "desc" (по убыванию), "asc" (по возрастанию)
     "show_funnel": True,                # Показывать воронку отсева после каждого уровня
 
     # === УРОВЕНЬ 1: БАЗОВЫЕ ПАРАМЕТРЫ ВЫПУСКА (Всегда активны) ===
-    "issuer_type": "all",               # "all", "corporate", "ofz", "municipal"
-    "coupon_type": "floater",             # "all", "fixed", "floater"
-    "min_days_to_mat": None,             # Мин. дней до погашения (None = без ограничения)
-    "max_days_to_mat": 365,           # Макс. дней до погашения (None = без ограничения)
+    "issuer_type": "corporate",               # "all", "corporate", "ofz", "municipal"
+    "coupon_type": "fixed",             # "all", "fixed", "floater"
+    "min_days_to_mat": 280,             # Мин. дней до погашения (None = без ограничения)
+    "max_days_to_mat": 400,           # Макс. дней до погашения (None = без ограничения)
     "has_offer": "no",                  # "no" (без оферты), "yes" (с офертой), "any" (не важно)
     "has_amortization": "no",           # "no" (без амортизации), "yes" (с амортизацией), "any" (не важно)
 
     # === УРОВЕНЬ 2: НАДЁЖНОСТЬ И ЛИКВИДНОСТЬ (Всегда активны) ===
     "min_rating": "all",                # "AAA", "AA+", ..., "BB-", "B-" или "all" / None
-    "max_rating": "all",                # Верхняя граница рейтинга или "all" / None
+    "max_rating": "BBB",                # Верхняя граница рейтинга или "all" / None
     "allow_unrated": True,              # True = оставлять бумаги без опубликованного рейтинга; False = исключать
     "min_volume_rub": 0,           # Мин. дневной оборот в ₽ (0 = не фильтровать по обороту)
 
     # === УРОВЕНЬ 3: МОДУЛЬ ТОНКОЙ НАСТРОЙКИ (Доходность, цена, частота купона) ===
-    "use_advanced_filters": False,      # <-- True = включить блок ниже; False = пропустить весь блок
+    "use_advanced_filters": True,      # <-- True = включить блок ниже; False = пропустить весь блок
     "advanced_filters": {
         "coupon_freq": ["monthly", "quarterly"],  # "all" или список: ["monthly", "quarterly", "semi", "annual"]
-        "min_price_pct": 85.0,          # Мин. чистая цена (% от номинала) или None
-        "max_price_pct": 103.0,         # Макс. чистая цена (% от номинала) или None
+        "min_price_pct": 99.0,          # Мин. чистая цена (% от номинала) или None
+        "max_price_pct": 101.0,         # Макс. чистая цена (% от номинала) или None
         "min_ytm": 16.0,                # Мин. YTM (% годовых, для fixed) или None
         "max_ytm": 35.0,                # Макс. YTM (% годовых, для fixed) или None
         "min_coupon_rate": 15.0,        # Мин. ставка купона к номиналу (%) или None
-        "max_coupon_rate": None,        # Макс. ставка купона к номиналу (%) или None
+        "max_coupon_rate": 21.0,        # Макс. ставка купона к номиналу (%) или None
         "min_current_coupon_yield": 15.0,  # Мин. текущая купонная доходность к цене (ТКД, %) или None
-        "max_current_coupon_yield": None,  # Макс. текущая купонная доходность к цене (ТКД, %) или None
+        "max_current_coupon_yield": 25.0,  # Макс. текущая купонная доходность к цене (ТКД, %) или None
     },
 
     # === СЕТЕВЫЕ НАСТРОЙКИ ===
